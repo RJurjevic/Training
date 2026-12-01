@@ -7,6 +7,8 @@ A C# console utility for inspecting Nodchip trainer logs from Vafra NNUE trainin
 - **1.0.0.0 and 2.0.0.0** generated Wolfram Mathematica scripts for plotting training progress.
 - **10.0.0.0** switches to Google Charts and generates timestamped HTML reports. I am moving away from Mathematica and will use Google Charts for training reports going forward.
 
+- **10.1.0.0** widens both charts and shows seven decimal places for validation loss and three for move accuracy in tooltips.
+
 ChatGPT wrote the entire Training utility.
 
 ## Build and run

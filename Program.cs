@@ -196,7 +196,7 @@ namespace Training
 <meta name=""viewport"" content=""width=device-width, initial-scale=1"">");
             html.AppendLine("<title>" + title + "</title>");
             html.AppendLine(@"<style>
-body { max-width: 1300px; margin: 24px auto; padding: 0 16px; font: 16px system-ui, sans-serif; }
+body { margin: 24px clamp(16px, 3vw, 48px); font: 16px system-ui, sans-serif; }
 form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 24px 0 8px; }
 fieldset { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; border: 1px solid #ccc; }
 input { width: 7em; }
@@ -313,10 +313,18 @@ function drawChart(id, title, axisTitle, column, visibleRows, emptyMessage) {
   const data = new google.visualization.DataTable();
   data.addColumn('number', 'Epoch');
   data.addColumn('number', axisTitle);
-  data.addRows(visibleRows.map(row => [row[0], row[column]]));
+  const decimalPlaces = column === 1 ? 7 : 3;
+  data.addRows(visibleRows.map(row => {
+    const value = row[column];
+    return [row[0], value === null ? null : { v: value, f: value.toFixed(decimalPlaces) }];
+  }));
 
   const chart = new google.visualization.LineChart(container);
+  const chartWidth = container.clientWidth;
+  const leftMargin = chartWidth < 600 ? 72 : 112;
+  const rightMargin = chartWidth < 600 ? 16 : 28;
   chart.draw(data, {
+    chartArea: { left: leftMargin, width: Math.max(1, chartWidth - leftMargin - rightMargin) },
     title: title,
     legend: 'none',
     hAxis: { title: epochAxisTitle, format: '0', viewWindow: { min: minEpoch, max: maxEpoch } },
