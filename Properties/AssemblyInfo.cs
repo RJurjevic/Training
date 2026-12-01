@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 // set of attributes. Change these attribute values to modify the information
 // associated with an assembly.
 [assembly: AssemblyTitle("Training")]
-[assembly: AssemblyDescription("C# utility for parsing Nodchip trainer logs and generating Mathematica plots for Vafra NNUE training progress.")]
+[assembly: AssemblyDescription("C# utility for parsing Nodchip trainer logs and generating HTML charts for Vafra NNUE training progress.")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("M&R Research Team")]
 [assembly: AssemblyProduct("Training")]
@@ -29,5 +29,5 @@ using System.Runtime.InteropServices;
 //      Build Number
 //      Revision
 //
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("10.0.0.0")]
+[assembly: AssemblyFileVersion("10.0.0.0")]

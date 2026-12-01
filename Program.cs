@@ -11,14 +11,19 @@ namespace Training
     internal sealed class Sample
     {
         public int Epoch { get; set; }
+        public long? ProcessedFens { get; set; }
         public double ValidLoss { get; set; }
-        public double MoveAccuracy { get; set; }
+        public double? MoveAccuracy { get; set; }
     }
 
     internal class Program
     {
         private static readonly Regex ProgressRegex = new Regex(
             @"^PROGRESS \(calc_loss\):.*?\bepoch\s+(\d+)\s*$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static readonly Regex ProcessedFensRegex = new Regex(
+            @",\s*(\d+)\s+sfens,",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         private static readonly Regex ValidLossRegex = new Regex(
@@ -29,47 +34,50 @@ namespace Training
             @"^\s*-\s*move accuracy\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)%\s*$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-        static void Main(string[] args)
+        static int Main(string[] args)
         {
             try
             {
                 if (args.Length != 1)
                 {
-                    Console.WriteLine("Usage: Training.exe <logfile>");
-                    return;
+                    Console.Error.WriteLine("Usage: Training.exe <logfile>");
+                    return 1;
                 }
 
-                string fileName = args[0];
+                string fileName = Path.GetFullPath(args[0]);
 
                 if (!File.Exists(fileName))
                 {
                     Console.Error.WriteLine("File not found: " + fileName);
-                    return;
+                    return 1;
                 }
 
                 List<Sample> samples = ReadSamples(fileName);
 
                 if (samples.Count == 0)
                 {
-                    Console.Error.WriteLine("No valid PROGRESS blocks found.");
-                    return;
+                    Console.Error.WriteLine("No validation loss found in PROGRESS blocks.");
+                    return 1;
                 }
 
                 samples = samples.OrderBy(s => s.Epoch).ToList();
 
-                string outputFile = Path.Combine(
-                    Path.GetDirectoryName(Path.GetFullPath(fileName)) ?? ".",
-                    "plot_progress.wl");
-
-                string runName = Path.GetFileNameWithoutExtension(fileName);
-                File.WriteAllText(outputFile, BuildMathematica(samples, runName), new UTF8Encoding(false));
-
+                Sample best = samples.OrderBy(s => s.ValidLoss).ThenBy(s => s.Epoch).First();
                 Console.WriteLine("Read {0} samples.", samples.Count);
-                Console.WriteLine("Wrote Mathematica file: {0}", outputFile);
+                Console.WriteLine(BestSummary(best));
+
+                DateTime generatedAt = DateTime.UtcNow;
+                string runName = Path.GetFileNameWithoutExtension(fileName);
+                string timestamp = generatedAt.ToString("yyyyMMdd-HHmmss'Z'", CultureInfo.InvariantCulture);
+                string reportBase = Path.Combine(Path.GetDirectoryName(fileName), runName + "-" + timestamp);
+                string outputFile = WriteReport(reportBase, BuildHtml(samples, best, runName, generatedAt));
+                Console.WriteLine("Wrote HTML report: {0}", outputFile);
+                return 0;
             }
             catch (Exception e)
             {
                 Console.Error.WriteLine(e.Message);
+                return 1;
             }
         }
 
@@ -78,6 +86,7 @@ namespace Training
             List<Sample> samples = new List<Sample>();
 
             int? currentEpoch = null;
+            long? currentProcessedFens = null;
             double? currentValidLoss = null;
             double? currentMoveAccuracy = null;
 
@@ -86,19 +95,21 @@ namespace Training
                 Match progressMatch = ProgressRegex.Match(line);
                 if (progressMatch.Success)
                 {
-                    if (currentEpoch.HasValue &&
-                        currentValidLoss.HasValue &&
-                        currentMoveAccuracy.HasValue)
+                    if (currentEpoch.HasValue && currentValidLoss.HasValue)
                     {
                         samples.Add(new Sample
                         {
                             Epoch = currentEpoch.Value,
+                            ProcessedFens = currentProcessedFens,
                             ValidLoss = currentValidLoss.Value,
-                            MoveAccuracy = currentMoveAccuracy.Value
+                            MoveAccuracy = currentMoveAccuracy
                         });
                     }
 
                     currentEpoch = int.Parse(progressMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+                    Match fensMatch = ProcessedFensRegex.Match(line);
+                    currentProcessedFens = long.TryParse(fensMatch.Groups[1].Value, NumberStyles.None,
+                        CultureInfo.InvariantCulture, out long processedFens) ? (long?)processedFens : null;
                     currentValidLoss = null;
                     currentMoveAccuracy = null;
                     continue;
@@ -125,344 +136,262 @@ namespace Training
                 }
             }
 
-            if (currentEpoch.HasValue &&
-                currentValidLoss.HasValue &&
-                currentMoveAccuracy.HasValue)
+            if (currentEpoch.HasValue && currentValidLoss.HasValue)
             {
                 samples.Add(new Sample
                 {
                     Epoch = currentEpoch.Value,
+                    ProcessedFens = currentProcessedFens,
                     ValidLoss = currentValidLoss.Value,
-                    MoveAccuracy = currentMoveAccuracy.Value
+                    MoveAccuracy = currentMoveAccuracy
                 });
             }
 
             return samples;
         }
-        // Display only: checkpoint selection still uses GetTrendSupportedSample.
-        // A 2,000-epoch neighbourhood, local linear fits and two robust reweightings.
-        private static double[] SmoothDisplayLoss(List<Sample> samples)
+        private static string BestSummary(Sample best)
         {
-            int n = samples.Count;
-            double[] result = new double[n];
-            double[] robust = Enumerable.Repeat(1.0, n).ToArray();
-            int[] left = new int[n], right = new int[n];
-            for (int i = 0; i < n; i++)
+            return string.Format(CultureInfo.InvariantCulture,
+                "Lowest validation loss: {0:R} at epoch {1}.", best.ValidLoss, best.Epoch);
+        }
+
+        private static string WriteReport(string reportBase, string html)
+        {
+            string temporaryFile = Path.Combine(Path.GetDirectoryName(reportBase), Path.GetRandomFileName());
+            try
             {
-                int lo = i, hi = i;
-                while (lo > 0 && (double)samples[i].Epoch - samples[lo - 1].Epoch <= 1000.0) lo--;
-                while (hi + 1 < n && (double)samples[hi + 1].Epoch - samples[i].Epoch <= 1000.0) hi++;
-                // Keep a usable fit when records are sparse, including at endpoints.
-                while (hi - lo + 1 < Math.Min(5, n))
+                using (var stream = new FileStream(temporaryFile, FileMode.CreateNew))
+                using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+                    writer.Write(html);
+
+                for (int number = 1; ; number++)
                 {
-                    if (lo > 0 && (hi == n - 1 ||
-                        (double)samples[i].Epoch - samples[lo - 1].Epoch <=
-                        (double)samples[hi + 1].Epoch - samples[i].Epoch)) lo--;
-                    else hi++;
-                }
-                left[i] = lo; right[i] = hi;
-            }
-            for (int pass = 0; pass < 3; pass++)
-            {
-                for (int i = 0; i < n; i++)
-                {
-                    double h = Math.Max(1000.0, Math.Max(
-                        (double)samples[i].Epoch - samples[left[i]].Epoch,
-                        (double)samples[right[i]].Epoch - samples[i].Epoch)) * 1.000001;
-                    double s0 = 0, s1 = 0, s2 = 0, v0 = 0, v1 = 0;
-                    // Retry with distance weights if robust weights reject the whole neighbourhood.
-                    for (int attempt = 0; attempt < 2; attempt++)
+                    string suffix = number == 1 ? "" : "-" + number.ToString(CultureInfo.InvariantCulture);
+                    string outputFile = reportBase + suffix + ".html";
+                    try
                     {
-                        s0 = s1 = s2 = v0 = v1 = 0;
-                        for (int j = left[i]; j <= right[i]; j++)
-                        {
-                            double z = ((double)samples[j].Epoch - samples[i].Epoch) / h;
-                            double u = 1.0 - Math.Pow(Math.Abs(z), 3);
-                            double w = u * u * u * (attempt == 0 ? robust[j] : 1.0);
-                            // Centre loss too, avoiding cancellation in nearly flat late training.
-                            double y = samples[j].ValidLoss - samples[i].ValidLoss;
-                            s0 += w; s1 += w * z; s2 += w * z * z;
-                            v0 += w * y; v1 += w * z * y;
-                        }
-                        if (s0 > 1e-12) break;
+                        File.Move(temporaryFile, outputFile);
+                        return outputFile;
                     }
-                    double det = s0 * s2 - s1 * s1;
-                    result[i] = samples[i].ValidLoss + (det > 1e-12 * s0 * s2
-                        ? (s2 * v0 - s1 * v1) / det : (s0 > 0 ? v0 / s0 : 0));
-                }
-                if (pass == 2) break;
-                double[] residuals = Enumerable.Range(0, n)
-                    .Select(i => Math.Abs(samples[i].ValidLoss - result[i])).OrderBy(x => x).ToArray();
-                double median = n % 2 == 0 ? (residuals[n / 2 - 1] + residuals[n / 2]) / 2 : residuals[n / 2];
-                if (median <= 1e-14) break;
-                for (int i = 0; i < n; i++)
-                {
-                    double u = Math.Abs(samples[i].ValidLoss - result[i]) / (6 * median);
-                    robust[i] = u >= 1 ? 0 : Math.Pow(1 - u * u, 2);
+                    catch (IOException) when (File.Exists(outputFile))
+                    {
+                        // Another snapshot already uses this name.
+                    }
                 }
             }
-            return result;
+            finally
+            {
+                File.Delete(temporaryFile);
+            }
         }
 
-
-        private static Sample GetTrendSupportedSample(List<Sample> samples, int smoothWindow)
+        private static string BuildHtml(List<Sample> samples, Sample best, string runName, DateTime generatedAt)
         {
-            if (samples == null || samples.Count == 0)
-                throw new ArgumentException("No samples supplied.", nameof(samples));
+            var html = new StringBuilder();
+            string title = "Vafra NNUE Training Progress · Run " + System.Net.WebUtility.HtmlEncode(runName);
+            html.AppendLine("<!doctype html>");
+            html.AppendLine(@"<html lang=""en"">
+<head>
+<meta charset=""utf-8"">
+<meta name=""viewport"" content=""width=device-width, initial-scale=1"">");
+            html.AppendLine("<title>" + title + "</title>");
+            html.AppendLine(@"<style>
+body { max-width: 1300px; margin: 24px auto; padding: 0 16px; font: 16px system-ui, sans-serif; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 24px 0 8px; }
+fieldset { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; border: 1px solid #ccc; }
+input { width: 7em; }
+.chart { height: 560px; }
+</style>
+</head>
+<body>");
+            html.AppendLine("<h1>" + title + "</h1>");
+            html.AppendLine("<p>Vafra, a Cfish clone · Flipped HalfKP 256x2-32-(32-1)x4 bucketed-tail architecture · Trained with a modified Nodchip trainer</p>");
+            html.AppendLine("<p>Generated <time datetime=\"" + generatedAt.ToString("O", CultureInfo.InvariantCulture) +
+                "\">" + generatedAt.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture) + "</time></p>");
+            html.AppendLine("<p>" + BestSummary(best) + "</p>");
+            bool hasMillionFensPerEpoch = samples.Any(s => s.Epoch > 0 && s.ProcessedFens.HasValue)
+                && samples.All(s => !s.ProcessedFens.HasValue || s.ProcessedFens.Value == s.Epoch * 1000000L);
+            string epochAxisTitle = hasMillionFensPerEpoch ? "Epoch (1,000 epochs = 1 billion FENs processed)" : "Epoch";
 
-            if (smoothWindow < 3)
-                smoothWindow = 3;
-
-            if (smoothWindow % 2 == 0)
-                smoothWindow--;
-
-            if (samples.Count < smoothWindow)
+            html.AppendLine(@"<form id=""epoch-range"">
+  <label>Start epoch <input id=""start-epoch"" type=""number"" min=""0"" step=""10"" required></label>
+  <label>End epoch <input id=""end-epoch"" type=""number"" min=""0"" step=""10"" required></label>
+  <fieldset>
+    <legend>Validation loss</legend>
+    <label>Min <input id=""loss-min"" type=""number"" step=""any"" placeholder=""Auto""></label>
+    <label>Max <input id=""loss-max"" type=""number"" step=""any"" placeholder=""Auto""></label>
+  </fieldset>
+  <fieldset>
+    <legend>Move accuracy (%)</legend>
+    <label>Min <input id=""accuracy-min"" type=""number"" min=""0"" max=""100"" step=""any"" placeholder=""Auto""></label>
+    <label>Max <input id=""accuracy-max"" type=""number"" min=""0"" max=""100"" step=""any"" placeholder=""Auto""></label>
+  </fieldset>
+  <button type=""submit"" disabled>Apply range</button>
+  <button type=""button"" id=""full-range"" disabled>Full run</button>
+</form>
+<p id=""range-message"" role=""status"" hidden></p>
+<div id=""loss"" class=""chart""></div>
+<div id=""accuracy"" class=""chart""></div>
+<p id=""chart-status"" role=""status"">Loading charts…</p>
+<noscript>The charts require JavaScript.</noscript>
+<script src=""https://www.gstatic.com/charts/loader.js""></script>
+<script>
+");
+            html.AppendLine("const epochAxisTitle = '" + epochAxisTitle + "';");
+            html.AppendLine("const rows = [");
+            foreach (Sample sample in samples)
             {
-                return samples
-                    .OrderBy(s => s.ValidLoss)
-                    .ThenBy(s => s.Epoch)
-                    .First();
+                html.AppendFormat(CultureInfo.InvariantCulture, "  [{0}, {1:R}, {2}],\n",
+                    sample.Epoch, sample.ValidLoss,
+                    sample.MoveAccuracy?.ToString("R", CultureInfo.InvariantCulture) ?? "null");
             }
 
-            var smoothPoints = new List<(double Epoch, double ValidLoss)>();
+            html.AppendLine(@"];
+const chartStatus = document.getElementById('chart-status');
+const form = document.getElementById('epoch-range');
+const start = document.getElementById('start-epoch');
+const end = document.getElementById('end-epoch');
+const verticalRanges = ['loss', 'accuracy'].map(id => ({
+  min: document.getElementById(id + '-min'),
+  max: document.getElementById(id + '-max'),
+  viewWindow: {}
+}));
+const reset = document.getElementById('full-range');
+const message = document.getElementById('range-message');
+const fullMin = Math.floor(rows[0][0] / 10) * 10;
+const fullMax = Math.max(fullMin + 10, Math.ceil(rows[rows.length - 1][0] / 10) * 10);
+let minEpoch = fullMin;
+let maxEpoch = fullMax;
+start.value = fullMin;
+end.value = fullMax;
 
-            for (int i = 0; i <= samples.Count - smoothWindow; i++)
-            {
-                List<Sample> window = samples.Skip(i).Take(smoothWindow).ToList();
+function applyRanges() {
+  minEpoch = start.valueAsNumber;
+  maxEpoch = end.valueAsNumber;
+  for (const range of verticalRanges) {
+    range.viewWindow = {};
+    if (range.min.value !== '') range.viewWindow.min = range.min.valueAsNumber;
+    if (range.max.value !== '') range.viewWindow.max = range.max.valueAsNumber;
+  }
+}
 
-                double avgEpoch = window.Average(s => (double)s.Epoch);
-                double avgValidLoss = window.Average(s => s.ValidLoss);
+function loadUrlRanges() {
+  const parameters = new URLSearchParams(window.location.search);
+  function loadLimit(input, fallback) {
+    const value = parameters.get(input.id);
+    input.value = value ?? fallback;
+    if (input.value === '' || !Number.isFinite(input.valueAsNumber) || !input.validity.valid)
+      input.value = fallback;
+  }
 
-                smoothPoints.Add((avgEpoch, avgValidLoss));
-            }
+  loadLimit(start, fullMin);
+  loadLimit(end, fullMax);
+  if (end.valueAsNumber <= start.valueAsNumber) {
+    start.value = fullMin;
+    end.value = fullMax;
+  }
 
-            double smoothMinEpoch = smoothPoints
-                .OrderBy(p => p.ValidLoss)
-                .ThenBy(p => p.Epoch)
-                .First()
-                .Epoch;
+  for (const {min, max} of verticalRanges) {
+    loadLimit(min, '');
+    loadLimit(max, '');
+    if (min.value !== '' && max.value !== '' && max.valueAsNumber <= min.valueAsNumber) {
+      min.value = '';
+      max.value = '';
+    }
+  }
 
-            return samples
-                .Where(s => s.Epoch <= smoothMinEpoch)
-                .OrderBy(s => s.ValidLoss)
-                .ThenBy(s => s.Epoch)
-                .First();
-        }
+  applyRanges();
+}
 
-        private static string BuildMathematica(List<Sample> samples, string runName)
-        {
-            Sample best = samples
-                .OrderBy(s => s.ValidLoss)
-                .ThenBy(s => s.Epoch)
-                .First();
+function drawChart(id, title, axisTitle, column, visibleRows, emptyMessage) {
+  const container = document.getElementById(id);
+  const valueCount = visibleRows.filter(row => row[column] !== null).length;
+  container.classList.toggle('chart', valueCount > 0);
+  container.textContent = valueCount ? '' : emptyMessage;
+  if (!valueCount) return;
 
-            const int smoothWindow = 101;
+  const data = new google.visualization.DataTable();
+  data.addColumn('number', 'Epoch');
+  data.addColumn('number', axisTitle);
+  data.addRows(visibleRows.map(row => [row[0], row[column]]));
 
-            Sample adopted = GetTrendSupportedSample(samples, smoothWindow);
+  const chart = new google.visualization.LineChart(container);
+  chart.draw(data, {
+    title: title,
+    legend: 'none',
+    hAxis: { title: epochAxisTitle, format: '0', viewWindow: { min: minEpoch, max: maxEpoch } },
+    vAxis: { title: axisTitle, viewWindow: verticalRanges[column - 1].viewWindow },
+    colors: [column === 1 ? '#c4252d' : '#245dcc'],
+    lineWidth: 2,
+    pointSize: valueCount === 1 ? 4 : 0,
+    interpolateNulls: false
+  });
+}
 
-            bool adoptedDiffers =
-                adopted.Epoch != best.Epoch ||
-                Math.Abs(adopted.ValidLoss - best.ValidLoss) > 1e-15;
+function drawCharts() {
+  const visibleRows = rows.filter(row => row[0] >= minEpoch && row[0] <= maxEpoch);
+  message.textContent = 'No recorded epochs in this range.';
+  message.hidden = visibleRows.length > 0;
 
-            string bestEpochText = best.Epoch.ToString(CultureInfo.InvariantCulture);
-            string bestVLossText = best.ValidLoss.ToString("F7", CultureInfo.InvariantCulture);
-            string bestSummaryText = "Lowest validation loss: " + bestVLossText + " at epoch " + bestEpochText + ".";
-            string bestPlotLabelText = "min = " + bestVLossText + " at epoch " + bestEpochText;
+  drawChart('loss', 'Validation loss by epoch', 'Validation loss', 1, visibleRows, '');
+  drawChart('accuracy', 'Move accuracy by epoch', 'Move accuracy (%)', 2, visibleRows,
+    visibleRows.length ? 'No move accuracy recorded in this range.' : '');
+  chartStatus.hidden = true;
+}
 
-            string adoptedEpochText = adopted.Epoch.ToString(CultureInfo.InvariantCulture);
-            string adoptedVLossText = adopted.ValidLoss.ToString("F7", CultureInfo.InvariantCulture);
-            string adoptedSummaryText = "Trend-supported validation loss: " + adoptedVLossText + " at epoch " + adoptedEpochText + ".";
-            string adoptedPlotLabelText = "trend = " + adoptedVLossText + " at epoch " + adoptedEpochText;
+if (window.google && google.charts) {
+  google.charts.load('current', { packages: ['corechart'] });
+  google.charts.setOnLoadCallback(function () {
+    form.querySelector('button[type=submit]').disabled = false;
+    reset.disabled = false;
+    loadUrlRanges();
 
-            int firstEpoch = samples.First().Epoch;
-            int lastEpoch = samples.Last().Epoch;
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      if (end.valueAsNumber <= start.valueAsNumber) {
+        end.setCustomValidity('End epoch must be greater than start epoch.');
+        end.reportValidity();
+        return;
+      }
+      const invalidRange = verticalRanges.find(({min, max}) =>
+        min.value !== '' && max.value !== '' && max.valueAsNumber <= min.valueAsNumber);
+      if (invalidRange) {
+        invalidRange.max.setCustomValidity('Maximum must be greater than minimum.');
+        invalidRange.max.reportValidity();
+        return;
+      }
 
-            StringBuilder sb = new StringBuilder();
+      applyRanges();
+      drawCharts();
+    });
 
-            sb.AppendLine("ClearAll[vloss, macc, bestEpoch, bestVLoss, adoptEpoch, adoptVLoss, epochMin, epochMax, smoothWindow, vlossSmooth, p1Base, p1Fit, p1, p2, nb, nbFile, scriptDir];");
-            sb.AppendLine();
-            sb.AppendLine("scriptDir = If[");
-            sb.AppendLine("  StringLength[$InputFileName] > 0,");
-            sb.AppendLine("  DirectoryName[ExpandFileName[$InputFileName]],");
-            sb.AppendLine("  Directory[]");
-            sb.AppendLine("];");
-            sb.AppendLine();
+    form.addEventListener('input', function () {
+      end.setCustomValidity('');
+      for (const range of verticalRanges) range.max.setCustomValidity('');
+    });
+    reset.addEventListener('click', function () {
+      end.setCustomValidity('');
+      for (const range of verticalRanges) {
+        range.min.value = '';
+        range.max.value = '';
+        range.max.setCustomValidity('');
+        range.viewWindow = {};
+      }
+      start.value = minEpoch = fullMin;
+      end.value = maxEpoch = fullMax;
+      drawCharts();
+    });
 
-            sb.Append("vloss = {");
-            for (int i = 0; i < samples.Count; i++)
-            {
-                if (i > 0)
-                {
-                    sb.Append(", ");
-                }
-
-                sb.Append("{");
-                sb.Append(samples[i].Epoch.ToString(CultureInfo.InvariantCulture));
-                sb.Append(", ");
-                sb.Append(samples[i].ValidLoss.ToString("G17", CultureInfo.InvariantCulture));
-                sb.Append("}");
-            }
-            sb.AppendLine("};");
-
-            sb.Append("macc = {");
-            for (int i = 0; i < samples.Count; i++)
-            {
-                if (i > 0)
-                {
-                    sb.Append(", ");
-                }
-
-                sb.Append("{");
-                sb.Append(samples[i].Epoch.ToString(CultureInfo.InvariantCulture));
-                sb.Append(", ");
-                sb.Append(samples[i].MoveAccuracy.ToString("G17", CultureInfo.InvariantCulture));
-                sb.Append("}");
-            }
-            sb.AppendLine("};");
-            sb.AppendLine();
-
-            sb.Append("bestEpoch = ");
-            sb.Append(bestEpochText);
-            sb.AppendLine(";");
-
-            sb.Append("bestVLoss = ");
-            sb.Append(best.ValidLoss.ToString("G17", CultureInfo.InvariantCulture));
-            sb.AppendLine(";");
-            sb.AppendLine();
-
-            sb.Append("adoptEpoch = ");
-            sb.Append(adoptedEpochText);
-            sb.AppendLine(";");
-
-            sb.Append("adoptVLoss = ");
-            sb.Append(adopted.ValidLoss.ToString("G17", CultureInfo.InvariantCulture));
-            sb.AppendLine(";");
-            sb.AppendLine();
-
-            sb.Append("epochMin = ");
-            sb.Append(firstEpoch.ToString(CultureInfo.InvariantCulture));
-            sb.AppendLine(";");
-
-            sb.Append("epochMax = ");
-            sb.Append(lastEpoch.ToString(CultureInfo.InvariantCulture));
-            sb.AppendLine(";");
-            sb.AppendLine();
-
-            sb.AppendLine("p1Base = ListLinePlot[");
-            sb.AppendLine("  vloss,");
-            sb.AppendLine("  Frame -> True,");
-            sb.AppendLine("  FrameLabel -> {\"epoch\", \"valid loss\"},");
-            sb.AppendLine("  PlotLabel -> Style[\"Validation Loss vs Epoch\", 16, Bold],");
-            sb.AppendLine("  PlotStyle -> Directive[Blue, Thick],");
-            sb.AppendLine("  GridLines -> Automatic,");
-            sb.AppendLine("  GridLinesStyle -> Directive[GrayLevel[0.85]],");
-            sb.AppendLine("  ImageSize -> {1300, 450},");
-            sb.AppendLine("  BaseStyle -> {FontFamily -> \"Arial\", FontSize -> 13},");
-            sb.AppendLine("  Epilog -> {");
-            sb.AppendLine("    Red, AbsolutePointSize[8], Point[{bestEpoch, bestVLoss}],");
-            sb.AppendLine("    Inset[");
-            sb.AppendLine("      Framed[");
-            sb.Append("        Style[\"");
-            sb.Append(bestPlotLabelText);
-            sb.AppendLine("\", 12],");
-            sb.AppendLine("        Background -> White,");
-            sb.AppendLine("        FrameMargins -> Tiny");
-            sb.AppendLine("      ],");
-            sb.AppendLine("      Offset[{140, 18}, {bestEpoch, bestVLoss}]");
-            sb.AppendLine("    ]");
-
-            if (adoptedDiffers)
-            {
-                sb.AppendLine("    ,Darker[Green], AbsolutePointSize[8], Point[{adoptEpoch, adoptVLoss}],");
-                sb.AppendLine("    Inset[");
-                sb.AppendLine("      Framed[");
-                sb.Append("        Style[\"");
-                sb.Append(adoptedPlotLabelText);
-                sb.AppendLine("\", 12],");
-                sb.AppendLine("        Background -> White,");
-                sb.AppendLine("        FrameMargins -> Tiny");
-                sb.AppendLine("      ],");
-                sb.AppendLine("      Offset[{140, -18}, {adoptEpoch, adoptVLoss}]");
-                sb.AppendLine("    ]");
-            }
-
-            sb.AppendLine("  }");
-            sb.AppendLine("];");
-            sb.AppendLine();
-
-            sb.Append("smoothWindow = ");
-            sb.Append(smoothWindow.ToString(CultureInfo.InvariantCulture));
-            sb.AppendLine(";");
-
-            // The display smoother is independent of the existing adoption rule.
-            double[] displayLoss = SmoothDisplayLoss(samples);
-            sb.AppendLine("vlossSmooth = {");
-            for (int i = 0; i < samples.Count; i++)
-            {
-                sb.Append("  {");
-                sb.Append(samples[i].Epoch.ToString(CultureInfo.InvariantCulture));
-                sb.Append(", ");
-                sb.Append(displayLoss[i].ToString("R", CultureInfo.InvariantCulture).Replace("E", "*^").Replace("e", "*^"));
-                sb.AppendLine(i + 1 == samples.Count ? "}" : "},");
-            }
-            sb.AppendLine("};");
-
-            sb.AppendLine("p1Fit = ListLinePlot[");
-            sb.AppendLine("  vlossSmooth,");
-            sb.AppendLine("  PlotStyle -> Directive[Orange, Dashed, Thick]");
-            sb.AppendLine("];");
-            sb.AppendLine();
-
-            sb.AppendLine("p1 = Show[p1Base, p1Fit];");
-            sb.AppendLine();
-
-            sb.AppendLine("p2 = ListLinePlot[");
-            sb.AppendLine("  macc,");
-            sb.AppendLine("  Frame -> True,");
-            sb.AppendLine("  FrameLabel -> {\"epoch\", \"move accuracy (%)\"},");
-            sb.AppendLine("  PlotLabel -> Style[\"Move Accuracy vs Epoch\", 16, Bold],");
-            sb.AppendLine("  PlotStyle -> Directive[DarkGray, Thick],");
-            sb.AppendLine("  GridLines -> Automatic,");
-            sb.AppendLine("  GridLinesStyle -> Directive[GrayLevel[0.85]],");
-            sb.AppendLine("  ImageSize -> {1300, 450},");
-            sb.AppendLine("  BaseStyle -> {FontFamily -> \"Arial\", FontSize -> 13}");
-            sb.AppendLine("];");
-            sb.AppendLine();
-
-            sb.AppendLine("nb = CreateDocument[");
-            sb.AppendLine("  {");
-            string notebookTitle = "Training Progress Plots " + runName;
-            sb.Append("    Cell[\"");
-            sb.Append(notebookTitle);
-            sb.AppendLine("\", \"Section\"],");
-            sb.AppendLine("    Cell[\"Generated from training log.\", \"Text\"],");
-
-            sb.Append("    Cell[\"");
-            sb.Append(bestSummaryText);
-            sb.AppendLine("\", \"Text\"],");
-
-            sb.Append("    Cell[\"");
-            sb.Append(adoptedSummaryText);
-            sb.AppendLine("\", \"Text\"],");
-
-            sb.AppendLine("    ExpressionCell[p1],");
-            sb.AppendLine("    ExpressionCell[p2]");
-            sb.AppendLine("  },");
-
-            sb.Append("  WindowTitle -> \"");
-            sb.Append(notebookTitle);
-            sb.AppendLine("\",");
-
-            sb.AppendLine("  Visible -> True");
-            sb.AppendLine("];");
-            sb.AppendLine();
-
-            sb.AppendLine("nbFile = FileNameJoin[{scriptDir, \"plot_progress.nb\"}];");
-            sb.AppendLine("NotebookSave[nb, nbFile];");
-            sb.AppendLine("Print[\"Wrote notebook to: \" <> nbFile];");
-            sb.AppendLine("nb");
-
-            return sb.ToString();
+    drawCharts();
+    window.addEventListener('resize', drawCharts);
+  });
+} else {
+  chartStatus.textContent = 'Could not load Google Charts. Check your internet connection.';
+}
+</script>
+</body>
+</html>");
+            return html.ToString();
         }
     }
 }

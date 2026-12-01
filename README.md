@@ -1,99 +1,40 @@
 # Training
 
-A small C# utility for parsing Nodchip trainer logs and generating Mathematica plots for Vafra NNUE training progress.
+A C# console utility for inspecting Nodchip trainer logs from Vafra NNUE training runs.
 
-## What it does
+## Version history
 
-This tool reads training log output containing repeated `PROGRESS (calc_loss)` blocks, extracts:
+- **1.0.0.0 and 2.0.0.0** generated Wolfram Mathematica scripts for plotting training progress.
+- **10.0.0.0** switches to Google Charts and generates timestamped HTML reports. I am moving away from Mathematica and will use Google Charts for training reports going forward.
 
-- epoch
-- validation loss
-- move accuracy
+ChatGPT wrote the entire Training utility.
 
-and generates a Wolfram Mathematica script and notebook for visualizing the run.
+## Build and run
 
-At the moment the generated plots include:
-
-- validation loss vs epoch
-- move accuracy vs epoch
-- the lowest observed validation loss
-- a smoothed trend line
-- a trend-supported validation loss suggestion
-
-## Background
-
-This utility is used in work around my Cfish clone **Vafra**, mainly for inspecting NNUE training runs produced with a slightly modified **Nodchip trainer**.
-
-The current workflow is:
-
-1. run training and save the trainer log to a text file
-2. run this utility on that log
-3. open the generated Mathematica script or notebook
-4. inspect the resulting plots and candidate validation-loss checkpoints
-
-## Usage
-
-Build and run the program with the trainer log file as the argument:
+Build `Training.slnx` in Visual Studio with the .NET Framework 4.8 targeting pack. From the repository root in Git Bash, run:
 
 ```bash
-Training.exe 15000.txt
+./bin/Release/Training.exe 'C:\TrainingLogs\20060.txt'
 ```
 
-For example, from the Release build directory:
+The program prints the number of parsed samples, the lowest observed validation loss and its epoch, and the report path. Equal losses select the earliest epoch.
 
-```bat
-Training.exe "C:\TrainingLogs\training.txt"
+Each run of the utility creates a new HTML snapshot beside the input log. For example, `20070.txt` produces a name like `20070-20261201-143025Z.html`, with the generation time in UTC also shown in the report. Snapshots generated in the same second receive a numbered suffix. Open it in a browser or upload it to a static web server. The page includes the parsed data, and the browser needs access to Google Charts to draw the plots.
+
+## Reading the report
+
+The two plots show validation loss and move accuracy (%) against epoch. When the log confirms the conversion, both horizontal axes show that 1,000 epochs equal 1 billion FENs processed. The program reads the `valid loss` and `move accuracy` lines from each `PROGRESS (calc_loss)` block. An epoch with a validation loss and pending move accuracy still counts toward the minimum and appears on the loss plot. Its accuracy is shown as missing. The report does not check which network checkpoints were saved.
+
+Use **Start epoch** and **End epoch** in multiples of 10 to set the visible range on both charts. **Full run** restores the recorded range. The lowest-loss summary covers the entire log.
+
+Set the **Min** and **Max** for either vertical axis and select **Apply range**. Leave either limit blank for automatic scaling on that side. Enter move accuracy as a number from 0 to 100. **Full run** also resets both vertical axes to automatic.
+
+## Preset ranges in report links
+
+Append query parameters to a newly generated report URL to set its opening view. For example:
+
+```text
+20070-20261201-125734Z.html?start-epoch=0&end-epoch=6760&loss-min=0.025&loss-max=0.055&accuracy-min=26
 ```
 
-The utility writes `plot_progress.wl` beside the input log, replacing an existing file of that name. It prints the number of parsed samples and the output path.
-
-In Mathematica, evaluate:
-
-```mathematica
-Get["C:/TrainingLogs/plot_progress.wl"]
-```
-
-The script opens a notebook containing the plots and saves it as `plot_progress.nb` in the script's directory. The executable generates the script; Mathematica generates the notebook when the script is evaluated.
-
-## Orange trend curve
-
-The orange dashed curve uses robust local linear smoothing (LOWESS-style). Previously it used a 101-record moving average, whose first and last estimates omitted the outer 50 records.
-
-For each recorded epoch, the new display smoother:
-
-- Uses observations within 1,000 epochs on either side: a 2,000-epoch neighbourhood in the interior. For sparse data it expands to at least five records, or all available records if fewer exist.
-- Fits a local straight line with tricube distance weights, giving nearby observations more influence.
-- Applies up to two bisquare residual reweightings after the initial fit, reducing the influence of isolated spikes.
-- Uses the available one-sided neighbourhood at the beginning and end, so the curve reaches the latest recorded epoch. Endpoint estimates have less support than interior estimates.
-
-The small local fits join into the displayed curved trend. The calculation centres epoch and loss locally for numerical stability, with weighted-mean fallbacks for degenerate fits. It runs in C#; Mathematica plots the resulting points.
-
-This is smoothing within the observed epoch range, with no forecast beyond it. It can retain local bends; it is not constrained to decrease monotonically. A wider neighbourhood would produce more smoothing while hiding shorter-term changes.
-
-Only the orange curve changed. The checkpoint-selection rules, raw data, markers, plot styling and axes remain unchanged.
-
-## Lowest and trend-supported validation loss
-
-Both suggestions identify actual parsed epoch/loss observations, not values taken from the orange curve. They refer to candidate networks only if the corresponding checkpoints were saved by the trainer; this utility does not save or verify network files.
-
-**Lowest validation loss** selects the smallest raw validation loss across all parsed samples, choosing the earliest epoch on a tie.
-
-**Trend-supported validation loss** retains the original selection rule:
-
-1. Calculate the average epoch and average loss for every complete window of 101 consecutive records.
-2. Find the window with the smallest average loss; use its average epoch as a cutoff. Ties choose the earlier cutoff.
-3. Among all raw samples at or before that cutoff, select the smallest validation loss, choosing the earliest epoch on a tie.
-
-With fewer than 101 samples, it selects the overall raw minimum instead.
-
-Thus, the trend-supported candidate is a record-low observation within the eligible prefix of the log. It need not be the overall minimum, a strict local minimum, or a checkpoint explicitly marked accepted by the trainer. It can match the overall minimum when that observation lies within the eligible prefix.
-
-For example, one run reports an overall minimum of 0.0291517 at epoch 31820 and a trend-supported candidate of 0.0291756 at epoch 31550. The later, lower observation is outside the eligible prefix for that run.
-
-The name describes this cutoff heuristic; it does not establish statistical significance or stronger chess play. Compare candidate networks with engine matches to assess playing strength.
-
-The orange display curve and this selection calculation intentionally use different smoothers. Extending the orange curve to the final epoch does not change either candidate. Results may change when additional log records are parsed.
-
-## Version 2.0.0.0
-
-The display curve now uses robust local linear smoothing and reaches both ends of the observed data. The existing checkpoint-selection logic is preserved.
+The supported parameters are `start-epoch`, `end-epoch`, `loss-min`, `loss-max`, `accuracy-min`, and `accuracy-max`. Each is optional. Omitted epoch bounds use the recorded range and omitted vertical bounds use automatic scaling. Invalid values are ignored, and reversed or equal bounds reset that axis to its default. Viewers can adjust the settings in the report after opening the link.
