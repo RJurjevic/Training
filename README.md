@@ -9,7 +9,9 @@ A C# console utility for inspecting Nodchip trainer logs from Vafra NNUE trainin
 
 - **10.1.0.0** widens both charts and shows seven decimal places for validation loss and three for move accuracy in tooltips.
 
-ChatGPT wrote the entire Training utility.
+- **11.0.0.0** adds an optional quadratic fit for recent validation loss and identifies the lowest observed loss where the fitted trend is falling or flat. Reports also identify the Training.exe version that generated them.
+
+ChatGPT implemented the entire Training utility in agentic mode, including coding, building and testing. Robert Jurjevic shaped the requirements, reviewed the reports and published the releases. This collaboration made it possible to iterate quickly on real training runs.
 
 ## Build and run
 
@@ -24,6 +26,8 @@ The program prints the number of parsed samples, the lowest observed validation 
 Each run of the utility creates a new HTML snapshot beside the input log. For example, `20070.txt` produces a name like `20070-20261201-143025Z.html`, with the generation time in UTC also shown in the report. Snapshots generated in the same second receive a numbered suffix. Open it in a browser or upload it to a static web server. The page includes the parsed data, and the browser needs access to Google Charts to draw the plots.
 
 ## Reading the report
+
+The header reads the trainer identifier, validation set and planned epochs from the log when available. It labels the known Vafra layer layout as the flipped HalfKP 256x2-32-(32-1)x4 bucketed-tail architecture. For Vafra runs with one million FENs per epoch and an epoch count divisible by four, it estimates the Leela corpus size using the four-pass training convention.
 
 The two plots show validation loss and move accuracy (%) against epoch. When the log confirms the conversion, both horizontal axes show that 1,000 epochs equal 1 billion FENs processed. The program reads the `valid loss` and `move accuracy` lines from each `PROGRESS (calc_loss)` block. An epoch with a validation loss and pending move accuracy still counts toward the minimum and appears on the loss plot. Its accuracy is shown as missing. The report does not check which network checkpoints were saved.
 
@@ -40,3 +44,15 @@ Append query parameters to a newly generated report URL to set its opening view.
 ```
 
 The supported parameters are `start-epoch`, `end-epoch`, `loss-min`, `loss-max`, `accuracy-min`, and `accuracy-max`. Each is optional. Omitted epoch bounds use the recorded range and omitted vertical bounds use automatic scaling. Invalid values are ignored, and reversed or equal bounds reset that axis to its default. Viewers can adjust the settings in the report after opening the link.
+
+## Optional validation-loss fit
+
+Training fits a quadratic through the latest 600 distinct recorded validation-loss epochs by default, corresponding to 6,000 epochs at the 10-epoch reporting cadence. To choose a different window, pass the epoch count as a second argument:
+
+```bash
+./bin/Release/Training.exe 'C:\TrainingLogs\20070.txt' 6000
+```
+
+Enter a multiple of 10 of at least 30, or use `0` to turn the fit off. The fit uses one point per epoch, taking the lowest loss if an epoch appears more than once. Gaps can make the fitted interval wider. If there are too few distinct epochs for the requested window, Training reports that the fit was skipped.
+
+The console and HTML report summarize the fit. They show the slope at the overall minimum when it lies in the fitted interval and the lowest observed loss with a falling or flat fitted slope. A slope of up to 1e-12 loss units per 1,000 epochs counts as flat. The validation-loss chart shows the fit as a thin dashed line. Changing the chart range leaves the fit calculation unchanged.

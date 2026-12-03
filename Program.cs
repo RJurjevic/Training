@@ -16,6 +16,95 @@ namespace Training
         public double? MoveAccuracy { get; set; }
     }
 
+    internal sealed class RunMetadata
+    {
+        private static readonly Regex TrainerBanner = new Regex(
+            @"^(Stockfish .+?) by .+$", RegexOptions.CultureInvariant);
+        private static readonly Regex LayerLine = new Regex(
+            @"^\s*-\s+\d+\s*-\s*(.+?)\s*$", RegexOptions.CultureInvariant);
+        private static readonly string[] VafraLayers =
+        {
+            "HalfKP(Friend)[41024->256x2]",
+            "InputSlice[512(0:512)]",
+            "AffineTransform[32<-512]",
+            "ClippedReLU[32]",
+            "BucketedTail[4x(32->32->1)]"
+        };
+
+        private readonly List<string> layers = new List<string>();
+        private bool readingParameters;
+        private bool readingLayers;
+
+        public string Trainer { get; private set; }
+        public string ValidationSet { get; private set; }
+        public int PlannedEpochs { get; private set; }
+        public long MinibatchSize { get; private set; }
+        public bool HasVafraArchitecture => layers.SequenceEqual(VafraLayers);
+
+        public void ReadHeaderLine(string line)
+        {
+            string text = line.Trim();
+            if (Trainer == null)
+            {
+                Match banner = TrainerBanner.Match(text);
+                if (banner.Success)
+                    Trainer = banner.Groups[1].Value;
+            }
+
+            if (text == "INFO: Parameters:")
+            {
+                readingParameters = true;
+                return;
+            }
+
+            if (text == "Layers:")
+            {
+                readingLayers = true;
+                return;
+            }
+
+            if (text.Length == 0)
+                return;
+
+            if (readingParameters)
+            {
+                int separator = text.IndexOf(':');
+                if (text.StartsWith("- ", StringComparison.Ordinal) && separator > 1)
+                {
+                    string key = text.Substring(2, separator - 2).Trim();
+                    string value = text.Substring(separator + 1).Trim();
+                    switch (key)
+                    {
+                        case "validation set":
+                            string name = value.Substring(Math.Max(value.LastIndexOf('\\'), value.LastIndexOf('/')) + 1);
+                            int extension = name.LastIndexOf('.');
+                            ValidationSet = extension > 0 ? name.Substring(0, extension) : name;
+                            break;
+                        case "epochs":
+                            if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int epochs))
+                                PlannedEpochs = epochs;
+                            break;
+                        case "minibatch size":
+                            if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long size))
+                                MinibatchSize = size;
+                            break;
+                    }
+                    return;
+                }
+                readingParameters = false;
+            }
+
+            if (readingLayers)
+            {
+                Match layer = LayerLine.Match(line);
+                if (layer.Success)
+                    layers.Add(layer.Groups[1].Value);
+                else
+                    readingLayers = false;
+            }
+        }
+    }
+
     internal class Program
     {
         private static readonly Regex ProgressRegex = new Regex(
@@ -38,9 +127,18 @@ namespace Training
         {
             try
             {
-                if (args.Length != 1)
+                if (args.Length < 1 || args.Length > 2)
                 {
-                    Console.Error.WriteLine("Usage: Training.exe <logfile>");
+                    Console.Error.WriteLine("Usage: Training.exe <logfile> [fit-epochs]");
+                    return 1;
+                }
+
+                int fitEpochs = 6000;
+                if (args.Length == 2 &&
+                    (!int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out fitEpochs) ||
+                     (fitEpochs != 0 && (fitEpochs < 30 || fitEpochs % 10 != 0))))
+                {
+                    Console.Error.WriteLine("Fit epochs must be 0 or a multiple of 10 of at least 30.");
                     return 1;
                 }
 
@@ -52,7 +150,8 @@ namespace Training
                     return 1;
                 }
 
-                List<Sample> samples = ReadSamples(fileName);
+                var metadata = new RunMetadata();
+                List<Sample> samples = ReadSamples(fileName, metadata);
 
                 if (samples.Count == 0)
                 {
@@ -65,12 +164,15 @@ namespace Training
                 Sample best = samples.OrderBy(s => s.ValidLoss).ThenBy(s => s.Epoch).First();
                 Console.WriteLine("Read {0} samples.", samples.Count);
                 Console.WriteLine(BestSummary(best));
+                string fitSummary = CalculateFit(samples, best, fitEpochs, out var fittedLoss);
+                if (fitSummary != null)
+                    Console.WriteLine(fitSummary);
 
                 DateTime generatedAt = DateTime.UtcNow;
                 string runName = Path.GetFileNameWithoutExtension(fileName);
                 string timestamp = generatedAt.ToString("yyyyMMdd-HHmmss'Z'", CultureInfo.InvariantCulture);
                 string reportBase = Path.Combine(Path.GetDirectoryName(fileName), runName + "-" + timestamp);
-                string outputFile = WriteReport(reportBase, BuildHtml(samples, best, runName, generatedAt));
+                string outputFile = WriteReport(reportBase, BuildHtml(samples, best, runName, generatedAt, fitSummary, fittedLoss, metadata));
                 Console.WriteLine("Wrote HTML report: {0}", outputFile);
                 return 0;
             }
@@ -81,7 +183,7 @@ namespace Training
             }
         }
 
-        private static List<Sample> ReadSamples(string fileName)
+        private static List<Sample> ReadSamples(string fileName, RunMetadata metadata)
         {
             List<Sample> samples = new List<Sample>();
 
@@ -93,6 +195,9 @@ namespace Training
             foreach (string line in File.ReadLines(fileName))
             {
                 Match progressMatch = ProgressRegex.Match(line);
+                if (!currentEpoch.HasValue && !progressMatch.Success)
+                    metadata.ReadHeaderLine(line);
+
                 if (progressMatch.Success)
                 {
                     if (currentEpoch.HasValue && currentValidLoss.HasValue)
@@ -155,6 +260,67 @@ namespace Training
                 "Lowest validation loss: {0:R} at epoch {1}.", best.ValidLoss, best.Epoch);
         }
 
+        private static string CalculateFit(List<Sample> samples, Sample best, int fitEpochs,
+            out Dictionary<int, double> fittedLoss)
+        {
+            fittedLoss = new Dictionary<int, double>();
+            if (fitEpochs == 0)
+                return null;
+
+            int count = fitEpochs / 10;
+            var distinct = samples.GroupBy(s => s.Epoch)
+                .Select(group => group.OrderBy(s => s.ValidLoss).First()).ToList();
+            if (distinct.Count < count)
+                return $"Quadratic fit skipped. Requested {count} distinct epochs, but only {distinct.Count} are recorded.";
+
+            var window = distinct.Skip(distinct.Count - count).ToList();
+            int firstEpoch = window[0].Epoch;
+            int lastEpoch = window[count - 1].Epoch;
+            double halfSpan = (lastEpoch - firstEpoch) / 2.0;
+            double midpoint = firstEpoch + halfSpan;
+            var x = window.Select(s => (s.Epoch - midpoint) / halfSpan).ToArray();
+            double xMean = x.Average();
+            var centered = x.Select(value => value - xMean).ToArray();
+            double variance = centered.Average(value => value * value);
+            double tilt = centered.Average(value => value * value * value) / variance;
+
+            // Remove the constant and linear components from x² before fitting its coefficient.
+            var quadratic = centered.Select(value => value * value - variance - tilt * value).ToArray();
+            double yMean = window.Average(s => s.ValidLoss);
+            var y = window.Select(s => s.ValidLoss - yMean).ToArray();
+            double a = quadratic.Zip(y, (left, right) => left * right).Average() /
+                quadratic.Average(value => value * value);
+            double b = centered.Zip(y, (left, right) => left * right).Average() / variance - a * tilt;
+            double c = yMean - a * variance;
+
+            Sample candidate = null;
+            for (int i = 0; i < count; i++)
+            {
+                double coordinate = centered[i];
+                Sample sample = window[i];
+                fittedLoss.Add(sample.Epoch, (a * coordinate + b) * coordinate + c);
+                double slope = (2 * a * coordinate + b) * (1000 / halfSpan);
+                if (slope <= 1e-12 && (candidate == null || sample.ValidLoss < candidate.ValidLoss))
+                    candidate = sample;
+            }
+
+            string bestSlope = "The overall minimum is outside the fit interval.";
+            if (best.Epoch >= firstEpoch && best.Epoch <= lastEpoch)
+            {
+                double coordinate = (best.Epoch - midpoint) / halfSpan - xMean;
+                double slope = (2 * a * coordinate + b) * (1000 / halfSpan);
+                bestSlope = string.Format(CultureInfo.InvariantCulture,
+                    "Fitted slope at the overall minimum is {0:e4} loss per 1,000 epochs.", slope);
+            }
+
+            string result = candidate == null
+                ? "No recorded epoch in the fit interval has a falling or flat fitted slope."
+                : string.Format(CultureInfo.InvariantCulture,
+                    "Lowest observed loss with a falling or flat fit is {0:F7} at epoch {1}.",
+                    candidate.ValidLoss, candidate.Epoch);
+            return $"Quadratic fit over {count} samples, epochs {firstEpoch} to {lastEpoch}. {bestSlope} {result}";
+        }
+
         private static string WriteReport(string reportBase, string html)
         {
             string temporaryFile = Path.Combine(Path.GetDirectoryName(reportBase), Path.GetRandomFileName());
@@ -185,7 +351,8 @@ namespace Training
             }
         }
 
-        private static string BuildHtml(List<Sample> samples, Sample best, string runName, DateTime generatedAt)
+        private static string BuildHtml(List<Sample> samples, Sample best, string runName, DateTime generatedAt,
+            string fitSummary, Dictionary<int, double> fittedLoss, RunMetadata metadata)
         {
             var html = new StringBuilder();
             string title = "Vafra NNUE Training Progress · Run " + System.Net.WebUtility.HtmlEncode(runName);
@@ -205,10 +372,31 @@ input { width: 7em; }
 </head>
 <body>");
             html.AppendLine("<h1>" + title + "</h1>");
-            html.AppendLine("<p>Vafra, a Cfish clone · Flipped HalfKP 256x2-32-(32-1)x4 bucketed-tail architecture · Trained with a modified Nodchip trainer</p>");
+            string engineDescription = metadata.HasVafraArchitecture
+                ? "Vafra, a Cfish clone · Flipped HalfKP 256x2-32-(32-1)x4 bucketed-tail architecture"
+                : "Vafra, a Cfish clone";
+            html.AppendLine("<p>" + engineDescription + "</p>");
+            if (metadata.Trainer != null)
+                html.AppendLine("<p>Trainer: " + System.Net.WebUtility.HtmlEncode(metadata.Trainer) +
+                    " · Modified Nodchip trainer</p>");
+            if (!string.IsNullOrWhiteSpace(metadata.ValidationSet))
+                html.AppendLine("<p>Validation set: <code>" + System.Net.WebUtility.HtmlEncode(metadata.ValidationSet) +
+                    "</code></p>");
+            if (metadata.PlannedEpochs > 0)
+            {
+                string planned = metadata.PlannedEpochs.ToString("N0", CultureInfo.InvariantCulture) + " epochs";
+                if (metadata.PlannedEpochs % 4 == 0 && metadata.MinibatchSize == 1000000)
+                {
+                    string corpus = (metadata.PlannedEpochs / 4).ToString("N0", CultureInfo.InvariantCulture);
+                    planned += " (four passes over the ≈" + corpus + " million-FEN Leela corpus)";
+                }
+                html.AppendLine("<p>Planned training: " + planned + "</p>");
+            }
             html.AppendLine("<p>Generated <time datetime=\"" + generatedAt.ToString("O", CultureInfo.InvariantCulture) +
-                "\">" + generatedAt.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture) + "</time></p>");
+                "\">" + generatedAt.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture) + "</time> by Training.exe " + typeof(Program).Assembly.GetName().Version + "</p>");
             html.AppendLine("<p>" + BestSummary(best) + "</p>");
+            if (fitSummary != null)
+                html.AppendLine("<p>" + System.Net.WebUtility.HtmlEncode(fitSummary) + "</p>");
             bool hasMillionFensPerEpoch = samples.Any(s => s.Epoch > 0 && s.ProcessedFens.HasValue)
                 && samples.All(s => !s.ProcessedFens.HasValue || s.ProcessedFens.Value == s.Epoch * 1000000L);
             string epochAxisTitle = hasMillionFensPerEpoch ? "Epoch (1,000 epochs = 1 billion FENs processed)" : "Epoch";
@@ -241,9 +429,11 @@ input { width: 7em; }
             html.AppendLine("const rows = [");
             foreach (Sample sample in samples)
             {
-                html.AppendFormat(CultureInfo.InvariantCulture, "  [{0}, {1:R}, {2}],\n",
+                html.AppendFormat(CultureInfo.InvariantCulture, "  [{0}, {1:R}, {2}, {3}],\n",
                     sample.Epoch, sample.ValidLoss,
-                    sample.MoveAccuracy?.ToString("R", CultureInfo.InvariantCulture) ?? "null");
+                    sample.MoveAccuracy?.ToString("R", CultureInfo.InvariantCulture) ?? "null",
+                    fittedLoss.TryGetValue(sample.Epoch, out double fitted)
+                        ? fitted.ToString("R", CultureInfo.InvariantCulture) : "null");
             }
 
             html.AppendLine(@"];
@@ -313,10 +503,18 @@ function drawChart(id, title, axisTitle, column, visibleRows, emptyMessage) {
   const data = new google.visualization.DataTable();
   data.addColumn('number', 'Epoch');
   data.addColumn('number', axisTitle);
+  const showFit = column === 1 && visibleRows.some(row => row[3] !== null);
+  if (showFit) data.addColumn('number', 'Quadratic fit');
   const decimalPlaces = column === 1 ? 7 : 3;
   data.addRows(visibleRows.map(row => {
     const value = row[column];
-    return [row[0], value === null ? null : { v: value, f: value.toFixed(decimalPlaces) }];
+    const epoch = row[0];
+    const point = [epoch, value === null ? null : { v: value, f: value.toFixed(decimalPlaces) }];
+    if (showFit) {
+      const fitted = row[3];
+      point.push(fitted === null ? null : { v: fitted, f: fitted.toFixed(7) });
+    }
+    return point;
   }));
 
   const chart = new google.visualization.LineChart(container);
@@ -326,7 +524,8 @@ function drawChart(id, title, axisTitle, column, visibleRows, emptyMessage) {
   chart.draw(data, {
     chartArea: { left: leftMargin, width: Math.max(1, chartWidth - leftMargin - rightMargin) },
     title: title,
-    legend: 'none',
+    legend: showFit ? { position: 'top' } : 'none',
+    series: showFit ? { 1: { color: '#c47500', lineWidth: 1, lineDashStyle: [6, 4] } } : {},
     hAxis: { title: epochAxisTitle, format: '0', viewWindow: { min: minEpoch, max: maxEpoch } },
     vAxis: { title: axisTitle, viewWindow: verticalRanges[column - 1].viewWindow },
     colors: [column === 1 ? '#c4252d' : '#245dcc'],
