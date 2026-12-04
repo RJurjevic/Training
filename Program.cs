@@ -172,7 +172,7 @@ namespace Training
                 string runName = Path.GetFileNameWithoutExtension(fileName);
                 string timestamp = generatedAt.ToString("yyyyMMdd-HHmmss'Z'", CultureInfo.InvariantCulture);
                 string reportBase = Path.Combine(Path.GetDirectoryName(fileName), runName + "-" + timestamp);
-                string outputFile = WriteReport(reportBase, BuildHtml(samples, best, runName, generatedAt, fitSummary, fittedLoss, metadata));
+                string outputFile = WriteReport(reportBase, BuildHtml(samples, best, runName, generatedAt, fitSummary, fittedLoss, metadata, fitEpochs));
                 Console.WriteLine("Wrote HTML report: {0}", outputFile);
                 return 0;
             }
@@ -352,7 +352,7 @@ namespace Training
         }
 
         private static string BuildHtml(List<Sample> samples, Sample best, string runName, DateTime generatedAt,
-            string fitSummary, Dictionary<int, double> fittedLoss, RunMetadata metadata)
+            string fitSummary, Dictionary<int, double> fittedLoss, RunMetadata metadata, int fitEpochs)
         {
             var html = new StringBuilder();
             string title = "Vafra NNUE Training Progress · Run " + System.Net.WebUtility.HtmlEncode(runName);
@@ -387,8 +387,8 @@ input { width: 7em; }
                 string planned = metadata.PlannedEpochs.ToString("N0", CultureInfo.InvariantCulture) + " epochs";
                 if (metadata.PlannedEpochs % 4 == 0 && metadata.MinibatchSize == 1000000)
                 {
-                    string corpus = (metadata.PlannedEpochs / 4).ToString("N0", CultureInfo.InvariantCulture);
-                    planned += " (four passes over the ≈" + corpus + " million-FEN Leela corpus)";
+                    string corpus = (metadata.PlannedEpochs / 4000m).ToString("0.###", CultureInfo.InvariantCulture);
+                    planned += " (four passes over the ≈" + corpus + " billion FENs in the Leela corpus)";
                 }
                 html.AppendLine("<p>Planned training: " + planned + "</p>");
             }
@@ -426,6 +426,7 @@ input { width: 7em; }
 <script>
 ");
             html.AppendLine("const epochAxisTitle = '" + epochAxisTitle + "';");
+            html.AppendLine("const fitEpochs = " + fitEpochs.ToString(CultureInfo.InvariantCulture) + ";");
             html.AppendLine("const rows = [");
             foreach (Sample sample in samples)
             {
@@ -474,8 +475,10 @@ function loadUrlRanges() {
       input.value = fallback;
   }
 
-  loadLimit(start, fullMin);
   loadLimit(end, fullMax);
+  const defaultStart = fitEpochs === 0 ? fullMin
+    : Math.max(fullMin, Math.floor((end.valueAsNumber - (fitEpochs / 2 + fitEpochs / 4)) / 10) * 10);
+  loadLimit(start, defaultStart);
   if (end.valueAsNumber <= start.valueAsNumber) {
     start.value = fullMin;
     end.value = fullMax;

@@ -43,7 +43,7 @@ Append query parameters to a newly generated report URL to set its opening view.
 20070-20261201-125734Z.html?start-epoch=0&end-epoch=6760&loss-min=0.025&loss-max=0.055&accuracy-min=26
 ```
 
-The supported parameters are `start-epoch`, `end-epoch`, `loss-min`, `loss-max`, `accuracy-min`, and `accuracy-max`. Each is optional. Omitted epoch bounds use the recorded range and omitted vertical bounds use automatic scaling. Invalid values are ignored, and reversed or equal bounds reset that axis to its default. Viewers can adjust the settings in the report after opening the link.
+The supported parameters are `start-epoch`, `end-epoch`, `loss-min`, `loss-max`, `accuracy-min`, and `accuracy-max`. Each is optional. The end defaults to the latest recorded epoch rounded up to a multiple of 10. The start defaults to three quarters of the configured fit window before the end, rounded down to a multiple of 10 and clamped to the start of the recorded range. With the fit disabled, the start defaults to the full recorded range. Omitted vertical bounds use automatic scaling. Invalid values are ignored, and reversed or equal bounds reset that axis to its default. Viewers can adjust the settings in the report after opening the link.
 
 ## Optional validation-loss fit
 
